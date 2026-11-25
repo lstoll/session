@@ -18,23 +18,19 @@ func TestRotatingAESGCM(t *testing.T) {
 	}
 
 	additionalData := []byte("cookie name")
-	oldSealed, err := sealAEAD(old, []byte("old session"), additionalData)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opened, err := openAEAD(rotated, oldSealed, additionalData)
+	nonce := make([]byte, old.NonceSize())
+	oldSealed := old.Seal(nil, nonce, []byte("old session"), additionalData)
+	opened, err := rotated.Open(nil, nonce, oldSealed, additionalData)
 	if err != nil || !bytes.Equal(opened, []byte("old session")) {
 		t.Fatalf("opening with previous key = %q, %v", opened, err)
 	}
 
-	newSealed, err := sealAEAD(rotated, []byte("new session"), additionalData)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openAEAD(old, newSealed, additionalData); err == nil {
+	nonce2 := bytes.Repeat([]byte{7}, rotated.NonceSize())
+	newSealed := rotated.Seal(nil, nonce2, []byte("new session"), additionalData)
+	if _, err := old.Open(nil, nonce2, newSealed, additionalData); err == nil {
 		t.Fatal("new ciphertext opened with old key")
 	}
-	opened, err = openAEAD(rotated, newSealed, additionalData)
+	opened, err = rotated.Open(nil, nonce2, newSealed, additionalData)
 	if err != nil || !bytes.Equal(opened, []byte("new session")) {
 		t.Fatalf("opening with current key = %q, %v", opened, err)
 	}

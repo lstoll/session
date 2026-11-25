@@ -1,267 +1,347 @@
 package session
 
 import (
-	"fmt"
-	"log/slog"
+	"context"
+	"errors"
 	"net/http"
 	"time"
 )
 
-type sessionContextKey[T any] struct {
-	manager *Manager[T]
+// Session is one request's view of a session. Load one with [Manager.Load].
+// A zero-value &Session{} is valid for in-memory [Key] operations in unit
+// tests; calling Save, Renew, or Destroy on a detached Session returns
+// [ErrDetached]. A Session is not safe for concurrent use.
+type Session struct {
+	mgr       *Manager
+	ctx       context.Context
+	cred      credential
+	rec       *record
+	expiresAt time.Time
+	pending   map[string]change
+	dead      error
 }
 
-// FlashLevel identifies how an application should present a flash message.
-// Applications may define additional levels.
-type FlashLevel string
-
-const (
-	// FlashLevelInfo identifies an informational flash.
-	FlashLevelInfo FlashLevel = "info"
-	// FlashLevelError identifies an error flash.
-	FlashLevelError FlashLevel = "error"
-)
-
-// Flash is a message that remains in the session until consumed by
-// TakeFlashes.
-type Flash struct {
-	// Level controls how the application presents the message.
-	Level FlashLevel `json:"level,omitempty"`
-	// Message is the content presented to the user.
-	Message string `json:"message"`
+// RenewOption configures [Session.Renew].
+type RenewOption interface {
+	applyRenew(*renewConfig)
 }
 
-// dbscServeConfigKey is used by Manager.Wrap to pass registration path into
-// InitiateDBSCRegistration.
-type dbscServeConfigKey struct{}
-
-type dbscServeConfig[T any] struct {
-	RegistrationPath              string
-	GenerateRegistrationChallenge func(sctx *Session[T], now time.Time) string
+type renewConfig struct {
+	freshLifetime bool
 }
 
-// Session is a request-scoped session. It is not safe for concurrent use.
-type Session[T any] struct {
-	mgr            *Manager[T]
-	reqW           http.ResponseWriter
-	reqR           *http.Request
-	meta           sessionMeta
-	working        *T
-	payload        []byte
-	zeroPayload    []byte
-	deleted        bool
-	rotate         bool
-	dataScheduled  bool
-	metaDirty      bool
-	pendingSaveErr error
+type renewOptionFunc func(*renewConfig)
 
-	isNew      bool
-	loaded     bool
-	aborted    bool
-	loadFailed bool
+func (f renewOptionFunc) applyRenew(c *renewConfig) { f(c) }
+
+// WithFreshLifetime resets CreatedAt to the current time during [Session.Renew],
+// starting a fresh MaxLifetime in one atomic operation (for example, at login
+// when transitioning from an anonymous pre-login session).
+func WithFreshLifetime() RenewOption {
+	return renewOptionFunc(func(c *renewConfig) { c.freshLifetime = true })
 }
 
-func (m *Manager[T]) newRequestSession() *Session[T] {
-	return &Session[T]{
-		mgr:         m,
-		isNew:       true,
-		meta:        sessionMeta{CreatedAt: time.Now()},
-		working:     new(T),
-		payload:     append([]byte(nil), m.zeroPayload...),
-		zeroPayload: append([]byte(nil), m.zeroPayload...),
+// IsNew reports whether the session has no stored state. It becomes false
+// only on a successful Save or Renew, and true only on a successful Destroy.
+func (s *Session) IsNew() bool {
+	return s.rec == nil
+}
+
+// CreatedAt returns when the session started. MaxLifetime is measured from
+// it. It returns the zero time for a new session.
+func (s *Session) CreatedAt() time.Time {
+	if s.rec == nil {
+		return time.Time{}
 	}
+	return s.rec.createdAt
 }
 
-// IsNew reports whether the session has no loaded state. It is also true after
-// Reset or Delete. With lazy loading, it remains true until the first access.
-func (s *Session[T]) IsNew() bool {
-	return s.isNew
+// DeviceBound reports whether this session has an enrolled DBSC device and
+// this request presented a valid bound proof.
+func (s *Session) DeviceBound() bool {
+	return false
 }
 
-func (s *Session[T]) ensureLoaded() {
-	if s.mgr == nil || s.reqW == nil || s.reqR == nil {
+func (s *Session) now() time.Time {
+	if s.mgr != nil {
+		return s.mgr.now()
+	}
+	return time.Now()
+}
+
+func (s *Session) reportKeyError(key string, err error) {
+	if s.mgr == nil || s.mgr.keyErrorHandler == nil {
 		return
 	}
-	s.mgr.ensureSessionLoaded(s.reqW, s.reqR, s)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mgr.keyErrorHandler(ctx, key, err)
 }
 
-func (s *Session[T]) assertMutable(operation string) {
-	if writer, ok := s.reqW.(interface{ responseCommitted() bool }); ok && writer.responseCommitted() {
-		panic("session: " + operation + " called after response committed")
+func (s *Session) checkPendingErrors() error {
+	for _, ch := range s.pending {
+		if ch.err != nil {
+			return ch.err
+		}
 	}
-}
-
-// Get returns the request's application data. It never returns nil. Call Save
-// after changing the data.
-func (s *Session[T]) Get() *T {
-	s.ensureLoaded()
-	if s.working == nil {
-		s.working = new(T)
-	}
-	return s.working
-}
-
-// Save snapshots the current application data for persistence at response
-// commit. Later changes require another Save. Encoding errors are reported to
-// the Manager's ErrorHandler at commit.
-func (s *Session[T]) Save() {
-	s.ensureLoaded()
-	s.assertMutable("Save")
-	if s.aborted || s.loadFailed {
-		return
-	}
-
-	if err := s.snapshotData(); err != nil {
-		s.pendingSaveErr = err
-		return
-	}
-	s.reviveForWrite()
-}
-
-func (s *Session[T]) snapshotData() error {
-	payload, err := s.mgr.codec.MarshalPayload(s.working)
-	if err != nil {
-		return fmt.Errorf("encoding application data: %w", err)
-	}
-	s.payload = payload
-	s.dataScheduled = true
-	s.pendingSaveErr = nil
 	return nil
 }
 
-// reviveForWrite turns a deleted request session into a fresh active session.
-// Its working pointer and zero-value payload were installed by markDeleted.
-func (s *Session[T]) reviveForWrite() {
-	if !s.deleted {
-		return
+func (s *Session) buildEntries(now time.Time) map[string]entry {
+	var out map[string]entry
+	if s.rec != nil {
+		for k, e := range s.rec.entries {
+			if !e.ExpiresAt.IsZero() && !now.Before(e.ExpiresAt) {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]entry, len(s.rec.entries))
+			}
+			out[k] = e
+		}
 	}
-	s.meta.CreatedAt = time.Now()
-	s.rotate = true
-	s.deleted = false
+	for k, ch := range s.pending {
+		if ch.deleted {
+			delete(out, k)
+			continue
+		}
+		if !ch.expiresAt.IsZero() && !now.Before(ch.expiresAt) {
+			delete(out, k)
+			continue
+		}
+		if out == nil {
+			out = make(map[string]entry, len(s.pending))
+		}
+		out[k] = entry{
+			Value:     ch.value,
+			ExpiresAt: ch.expiresAt,
+		}
+	}
+	return out
 }
 
-// Delete schedules the session for deletion and replaces its application data
-// with a new zero value. Pointers returned by an earlier Get are detached.
-//
-// A KV-backed Manager deletes stored state. A cookie-backed Manager can only
-// expire the current client's cookie.
-func (s *Session[T]) Delete() {
-	s.ensureLoaded()
-	s.assertMutable("Delete")
-	if s.aborted || s.loadFailed {
-		return
-	}
-
-	s.markDeleted()
-}
-
-func (s *Session[T]) markDeleted() {
-	s.meta = sessionMeta{}
-	s.working = new(T)
-	s.payload = append([]byte(nil), s.zeroPayload...)
-	s.isNew = true
-	s.deleted = true
-	s.rotate = false
-	s.dataScheduled = false
-	s.metaDirty = false
-	s.pendingSaveErr = nil
-}
-
-// Reset rotates the session identifier and snapshots the current data. It also
-// restarts the session lifetime.
-//
-// Use Reset when establishing an authenticated identity. A KV-backed Manager
-// invalidates the old identifier. A cookie-backed Manager cannot revoke copies
-// of an earlier cookie.
-func (s *Session[T]) Reset() {
-	s.ensureLoaded()
-	s.assertMutable("Reset")
-	if s.aborted || s.loadFailed {
-		return
-	}
-	if err := s.snapshotData(); err != nil {
-		s.pendingSaveErr = err
-	}
-
-	now := time.Now()
-	s.meta.CreatedAt = now
-	s.meta.UpdatedAt = now
-	s.deleted = false
-	s.rotate = true
-	s.isNew = true
-	s.metaDirty = true
-}
-
-// TakeFlashes returns and removes all queued flashes. It returns nil without
-// scheduling a write when the queue is empty.
-func (s *Session[T]) TakeFlashes() []Flash {
-	s.ensureLoaded()
-	if s.aborted || s.loadFailed {
-		return nil
-	}
-	if len(s.meta.Flashes) == 0 {
-		return nil
-	}
-	s.assertMutable("TakeFlashes")
-	flashes := append([]Flash(nil), s.meta.Flashes...)
-	s.meta.Flashes = nil
-	s.metaDirty = true
-	return flashes
-}
-
-// AddFlash queues a flash and schedules session metadata for persistence.
-func (s *Session[T]) AddFlash(flash Flash) {
-	s.ensureLoaded()
-	s.assertMutable("AddFlash")
-	if s.aborted || s.loadFailed {
-		return
-	}
-
-	s.reviveForWrite()
-	s.meta.Flashes = append(s.meta.Flashes, flash)
-	s.metaDirty = true
-}
-
-// IsDeviceBound reports whether the session is bound to a device.
-func (s *Session[T]) IsDeviceBound() bool {
-	s.ensureLoaded()
-	if s.aborted || s.loadFailed {
+func (s *Session) isExpiredAt(now time.Time) bool {
+	if s.rec == nil {
 		return false
 	}
-
-	return len(s.meta.DBSCPublicJWK) > 0
+	if !s.expiresAt.IsZero() && !now.Before(s.expiresAt) {
+		return true
+	}
+	if s.mgr.maxLifetime > 0 && !now.Before(s.rec.createdAt.Add(s.mgr.maxLifetime)) {
+		return true
+	}
+	return false
 }
 
-// InitiateDBSCRegistration adds a Secure-Session-Registration header without
-// saving application data. It does nothing for a bound session or a request
-// that is not eligible for registration.
+// Save persists pending changes to storage and sets the session cookie when
+// creating a new session. Concurrent saves are last-writer-wins.
 //
-// The Manager must configure DBSCRefreshInterval and DBSCRegistrationPath.
-func (s *Session[T]) InitiateDBSCRegistration(w http.ResponseWriter, r *http.Request) {
-	s.ensureLoaded()
-	s.assertMutable("InitiateDBSCRegistration")
-	if s.aborted {
-		return
+// Save is a no-op when there are no pending changes, or on a new session when
+// pending changes leave no keys (use Renew to establish an empty session).
+func (s *Session) Save(ctx context.Context, w http.ResponseWriter) error {
+	if s.mgr == nil {
+		return ErrDetached
 	}
-	if len(s.meta.DBSCPublicJWK) > 0 {
-		slog.DebugContext(r.Context(), "dbsc InitiateDBSCRegistration skipped", "reason", "already_device_bound")
-		return
+	if s.dead != nil {
+		return s.dead
 	}
-	if !dbscShouldOfferRegistration(r) {
-		slog.DebugContext(r.Context(), "dbsc InitiateDBSCRegistration skipped", "reason", "not_first_party",
-			dbscFetchMetadata(r))
-		return
+	if len(s.pending) == 0 {
+		return nil
 	}
-
-	cfg, ok := r.Context().Value(dbscServeConfigKey{}).(dbscServeConfig[T])
-	if !ok || cfg.RegistrationPath == "" || cfg.GenerateRegistrationChallenge == nil {
-		http.Error(w, "DBSC registration not configured on session manager", http.StatusInternalServerError)
-		return
+	if err := s.checkPendingErrors(); err != nil {
+		return err
 	}
 
-	challenge := cfg.GenerateRegistrationChallenge(s, time.Now())
+	now := s.mgr.now()
+	if s.isExpiredAt(now) {
+		s.dead = ErrExpired
+		return ErrExpired
+	}
 
-	w.Header().Add("Secure-Session-Registration", dbscRegistrationHeader(cfg.RegistrationPath, challenge))
-	slog.DebugContext(r.Context(), "dbsc InitiateDBSCRegistration",
-		"path", cfg.RegistrationPath, "challenge_len", len(challenge))
+	entries := s.buildEntries(now)
+	if s.IsNew() && len(entries) == 0 {
+		s.pending = nil
+		return nil
+	}
+
+	createdAt := now
+	if !s.IsNew() {
+		createdAt = s.rec.createdAt
+	}
+	exp := s.mgr.expiresAt(now, createdAt)
+	newRec := &record{createdAt: createdAt, entries: entries}
+	encoded, err := encodeRecord(newRec)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > s.mgr.maxSize {
+		return ErrTooLarge
+	}
+
+	if s.IsNew() {
+		cred, err := newCredential()
+		if err != nil {
+			return err
+		}
+		cookieVal, err := formatCookieValue(cred, s.mgr.idAuth)
+		if err != nil {
+			return err
+		}
+		added, err := s.mgr.store.Add(ctx, cred.recKey(), exp, encoded)
+		if err != nil {
+			return err
+		}
+		if !added {
+			return errors.New("session: credential collision")
+		}
+		s.mgr.writeCookieValue(w, cookieVal, createdAt, now)
+		s.cred = cred
+		s.rec = newRec
+		s.expiresAt = exp
+		s.pending = nil
+		return nil
+	}
+
+	replaced, err := s.mgr.store.Replace(ctx, s.cred.recKey(), exp, encoded)
+	if err != nil {
+		return err
+	}
+	if !replaced {
+		s.dead = ErrRevoked
+		return ErrRevoked
+	}
+	s.rec = newRec
+	s.expiresAt = exp
+	s.pending = nil
+	return nil
+}
+
+// Renew replaces the session credential and saves pending changes. Use it
+// when the authenticated identity changes, such as at login, so a credential
+// issued before the change cannot be reused. On a new session it creates the
+// session even with no keys set.
+//
+// Renew preserves CreatedAt by default; pass [WithFreshLifetime] to start a
+// fresh MaxLifetime.
+//
+// Renew adds the new record before deleting the old record, so a failure on
+// Add leaves the existing session intact. If another request already renewed
+// or destroyed the old credential, Renew cleans up the unused record and
+// returns [ErrRevoked].
+func (s *Session) Renew(ctx context.Context, w http.ResponseWriter, opts ...RenewOption) error {
+	if s.mgr == nil {
+		return ErrDetached
+	}
+	if s.dead != nil {
+		return s.dead
+	}
+	if err := s.checkPendingErrors(); err != nil {
+		return err
+	}
+
+	var cfg renewConfig
+	for _, o := range opts {
+		o.applyRenew(&cfg)
+	}
+
+	now := s.mgr.now()
+	if !s.IsNew() && s.isExpiredAt(now) {
+		s.dead = ErrExpired
+		return ErrExpired
+	}
+
+	entries := s.buildEntries(now)
+	createdAt := now
+	if !s.IsNew() && !cfg.freshLifetime {
+		createdAt = s.rec.createdAt
+	}
+	exp := s.mgr.expiresAt(now, createdAt)
+	newRec := &record{createdAt: createdAt, entries: entries}
+	encoded, err := encodeRecord(newRec)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > s.mgr.maxSize {
+		return ErrTooLarge
+	}
+
+	if s.IsNew() {
+		cred, err := newCredential()
+		if err != nil {
+			return err
+		}
+		cookieVal, err := formatCookieValue(cred, s.mgr.idAuth)
+		if err != nil {
+			return err
+		}
+		added, err := s.mgr.store.Add(ctx, cred.recKey(), exp, encoded)
+		if err != nil {
+			return err
+		}
+		if !added {
+			return errors.New("session: credential collision")
+		}
+		s.mgr.writeCookieValue(w, cookieVal, createdAt, now)
+		s.cred = cred
+		s.rec = newRec
+		s.expiresAt = exp
+		s.pending = nil
+		return nil
+	}
+
+	newCred, err := s.cred.rotateSecret()
+	if err != nil {
+		return err
+	}
+	cookieVal, err := formatCookieValue(newCred, s.mgr.idAuth)
+	if err != nil {
+		return err
+	}
+	added, err := s.mgr.store.Add(ctx, newCred.recKey(), exp, encoded)
+	if err != nil {
+		return err
+	}
+	if !added {
+		return errors.New("session: credential collision")
+	}
+
+	deleted, err := s.mgr.store.Delete(ctx, s.cred.recKey())
+	if err != nil {
+		return err
+	}
+	if deleted == 0 {
+		_, _ = s.mgr.store.Delete(ctx, newCred.recKey())
+		s.dead = ErrRevoked
+		return ErrRevoked
+	}
+
+	s.mgr.writeCookieValue(w, cookieVal, createdAt, now)
+	s.cred = newCred
+	s.rec = newRec
+	s.expiresAt = exp
+	s.pending = nil
+	return nil
+}
+
+// Destroy deletes the session from storage, expires its cookie, and discards
+// pending changes (including encoding errors). The Session is then new and
+// empty, including after ErrRevoked or ErrExpired.
+func (s *Session) Destroy(ctx context.Context, w http.ResponseWriter) error {
+	if s.mgr == nil {
+		return ErrDetached
+	}
+	if !s.IsNew() && s.dead == nil {
+		if _, err := s.mgr.store.Delete(ctx, s.cred.recKey()); err != nil {
+			return err
+		}
+	}
+	s.cred = credential{}
+	s.rec = nil
+	s.expiresAt = time.Time{}
+	s.pending = nil
+	s.dead = nil
+	s.mgr.clearCookie(w)
+	return nil
 }
