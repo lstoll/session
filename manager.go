@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"net/http"
@@ -79,6 +80,7 @@ type ManagerOptions struct {
 // safe for concurrent use.
 type Manager struct {
 	store           Store
+	aead            cipher.AEAD
 	maxLifetime     time.Duration
 	idleTimeout     time.Duration
 	maxSize         int
@@ -115,37 +117,9 @@ func NewManager(store Store, opts ManagerOptions) (*Manager, error) {
 		maxSize = DefaultMaxSize
 	}
 
-	cookie := opts.Cookie
-	if cookie.Path == "" {
-		cookie.Path = "/"
-	}
-	if cookie.SameSite == 0 {
-		cookie.SameSite = http.SameSiteLaxMode
-	}
-	if cookie.Name == "" {
-		if cookie.Insecure {
-			cookie.Name = "session"
-		} else {
-			cookie.Name = "__Host-session"
-		}
-	}
-
-	if strings.HasPrefix(cookie.Name, "__Host-") {
-		if cookie.Insecure {
-			return nil, fmt.Errorf("session: cookie %q cannot be used with Insecure: true", cookie.Name)
-		}
-		if cookie.Path != "/" {
-			return nil, fmt.Errorf("session: cookie %q requires Path \"/\", got %q", cookie.Name, cookie.Path)
-		}
-	}
-	if strings.HasPrefix(cookie.Name, "__Secure-") && cookie.Insecure {
-		return nil, fmt.Errorf("session: cookie %q cannot be used with Insecure: true", cookie.Name)
-	}
-	if cookie.SameSite == http.SameSiteNoneMode && cookie.Insecure {
-		return nil, errors.New("session: SameSiteNoneMode cannot be used with Insecure: true")
-	}
-	if cookie.Persist && maxLifetime == 0 {
-		return nil, errors.New("session: Cookie.Persist requires MaxLifetime > 0")
+	cookie, err := validateCookieConfig(opts.Cookie, maxLifetime)
+	if err != nil {
+		return nil, err
 	}
 
 	dbscCfg, err := validateDBSC(opts.DBSC, cookie, maxLifetime, idleTimeout)
@@ -171,9 +145,45 @@ func NewManager(store Store, opts ManagerOptions) (*Manager, error) {
 	}, nil
 }
 
-// Load reads the request's session from the store. Missing, malformed,
-// unauthenticated, or expired cookies return a new empty [Session] with nil
-// error. Store failures are returned to the caller.
+func validateCookieConfig(cookie CookieConfig, maxLifetime time.Duration) (CookieConfig, error) {
+	if cookie.Path == "" {
+		cookie.Path = "/"
+	}
+	if cookie.SameSite == 0 {
+		cookie.SameSite = http.SameSiteLaxMode
+	}
+	if cookie.Name == "" {
+		if cookie.Insecure {
+			cookie.Name = "session"
+		} else {
+			cookie.Name = "__Host-session"
+		}
+	}
+
+	if strings.HasPrefix(cookie.Name, "__Host-") {
+		if cookie.Insecure {
+			return CookieConfig{}, fmt.Errorf("session: cookie %q cannot be used with Insecure: true", cookie.Name)
+		}
+		if cookie.Path != "/" {
+			return CookieConfig{}, fmt.Errorf("session: cookie %q requires Path \"/\", got %q", cookie.Name, cookie.Path)
+		}
+	}
+	if strings.HasPrefix(cookie.Name, "__Secure-") && cookie.Insecure {
+		return CookieConfig{}, fmt.Errorf("session: cookie %q cannot be used with Insecure: true", cookie.Name)
+	}
+	if cookie.SameSite == http.SameSiteNoneMode && cookie.Insecure {
+		return CookieConfig{}, errors.New("session: SameSiteNoneMode cannot be used with Insecure: true")
+	}
+	if cookie.Persist && maxLifetime == 0 {
+		return CookieConfig{}, errors.New("session: Cookie.Persist requires MaxLifetime > 0")
+	}
+	return cookie, nil
+}
+
+// Load reads the request's session from the store (or decrypts the session
+// cookie for a cookie manager). Missing, malformed, unauthenticated, or
+// expired cookies return a new empty [Session] with nil error. Store failures
+// are returned to the caller.
 //
 // When DBSC is enabled and the session has an enrolled device binding, Load
 // validates the short-lived bound cookie. If the bound proof is missing or
@@ -181,11 +191,14 @@ func NewManager(store Store, opts ManagerOptions) (*Manager, error) {
 // [ErrDeviceBindingRequired] (while Renew and Destroy can still replace or
 // clear the cookie).
 //
-// When IdleTimeout is configured, Load may extend the record's store expiry
-// via [Store.Touch], rate-limited to a fraction of IdleTimeout. For bound
-// sessions, the binding record is touched before the session record. Touch
-// errors are ignored.
+// When IdleTimeout is configured on a store-backed Manager, Load may extend
+// the record's store expiry via [Store.Touch], rate-limited to a fraction of
+// IdleTimeout. For bound sessions, the binding record is touched before the
+// session record. Touch errors are ignored.
 func (m *Manager) Load(r *http.Request) (*Session, error) {
+	if m.aead != nil {
+		return m.loadCookie(r)
+	}
 	ctx := r.Context()
 	allowOffer := dbscFirstPartyRequest(r)
 	c, err := r.Cookie(m.cookie.Name)
@@ -311,7 +324,7 @@ func (m *Manager) expiresAt(now, createdAt time.Time) time.Time {
 	}
 }
 
-func (m *Manager) writeCookieValue(w http.ResponseWriter, val string, createdAt, now time.Time) {
+func (m *Manager) buildCookie(val string, createdAt, now time.Time) *http.Cookie {
 	cookie := &http.Cookie{
 		Name:     m.cookie.Name,
 		Value:    val,
@@ -328,8 +341,12 @@ func (m *Manager) writeCookieValue(w http.ResponseWriter, val string, createdAt,
 		}
 		cookie.MaxAge = maxAge
 	}
+	return cookie
+}
+
+func (m *Manager) writeCookieValue(w http.ResponseWriter, val string, createdAt, now time.Time) {
 	setNoStore(w)
-	http.SetCookie(w, cookie)
+	http.SetCookie(w, m.buildCookie(val, createdAt, now))
 }
 
 func (m *Manager) clearCookie(w http.ResponseWriter) {

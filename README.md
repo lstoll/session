@@ -74,6 +74,20 @@ by SQL, Redis/Valkey, DynamoDB, and etcd without CAS, versions, or Lua.
 Stores must not evict records before `expiresAt`. Use `storetest` to verify an
 implementation.
 
+### Encrypted cookie sessions
+
+`NewCookieManager(aead, opts)` stores the entire session in one encrypted
+cookie using a `cipher.AEAD` (such as `NewRotatingAESGCM(currentKey, prevKeys...)`),
+sharing the same `Key[T]`, `Session`, and `Middleware` API.
+
+Caveats compared to a store-backed `Manager`:
+- **4 KiB limit:** the encoded `Set-Cookie` header must fit in 4 KiB (`ErrTooLarge` otherwise).
+- **No server-side revocation:** `Destroy` and `Renew` only expire/replace the current client's cookie; previously copied cookies stay valid until expiry.
+- **Replay:** a client can replay any earlier unexpired cookie, rolling back changes (including `Take` deletions).
+- **Concurrency:** whole-session last-writer-wins across concurrent requests.
+- **Idle timeout:** read-only `Load` does not emit `Set-Cookie`, so `IdleTimeout` is only extended on `Save` or `Renew`.
+- **No DBSC:** DBSC requires server-side state to prevent downgrade/replay and is not supported (`OfferDeviceBinding` returns `ErrUnsupported`).
+
 ## DBSC
 
 Configure `ManagerOptions.DBSC` to bind sessions to a device key using

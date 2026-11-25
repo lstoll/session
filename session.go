@@ -209,6 +209,16 @@ func (s *Session) Save(ctx context.Context, w http.ResponseWriter) error {
 	exp := s.mgr.expiresAt(now, createdAt)
 	bound := s.binding != nil || (s.rec != nil && s.rec.bound)
 	newRec := &record{createdAt: createdAt, entries: entries, bound: bound}
+
+	if s.mgr.aead != nil {
+		if err := s.mgr.writeEncryptedCookie(w, newRec, exp, now); err != nil {
+			return err
+		}
+		s.rec = newRec
+		s.expiresAt = exp
+		s.pending = nil
+		return nil
+	}
 	encoded, err := encodeRecord(newRec)
 	if err != nil {
 		return err
@@ -319,6 +329,16 @@ func (s *Session) Renew(ctx context.Context, w http.ResponseWriter, opts ...Rene
 	exp := s.mgr.expiresAt(now, createdAt)
 	bound := s.binding != nil || (s.rec != nil && s.rec.bound)
 	newRec := &record{createdAt: createdAt, entries: entries, bound: bound}
+
+	if s.mgr.aead != nil {
+		if err := s.mgr.writeEncryptedCookie(w, newRec, exp, now); err != nil {
+			return err
+		}
+		s.rec = newRec
+		s.expiresAt = exp
+		s.pending = nil
+		return nil
+	}
 	encoded, err := encodeRecord(newRec)
 	if err != nil {
 		return err
@@ -412,7 +432,7 @@ func (s *Session) Destroy(ctx context.Context, w http.ResponseWriter) error {
 	if s.mgr == nil {
 		return ErrDetached
 	}
-	if !s.IsNew() && s.dead == nil {
+	if s.mgr.store != nil && !s.IsNew() && s.dead == nil {
 		deleted, err := s.mgr.store.Delete(ctx, s.cred.recKey())
 		if err != nil {
 			return err
