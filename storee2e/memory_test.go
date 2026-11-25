@@ -4,11 +4,11 @@ import (
 	"testing"
 
 	"lds.li/session"
-	"lds.li/session/kvtest"
+	"lds.li/session/storetest"
 )
 
 func TestMemoryKV_E2E(t *testing.T) {
-	kv := session.NewMemoryKV()
+	kv := session.NewMemoryStore()
 
-	kvtest.RunComplianceTest(t, kv, nil)
+	storetest.RunComplianceTest(t, kv, nil)
 }

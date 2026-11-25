@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql" // Import MySQL driver
-	"lds.li/session/kvtest"
-	"lds.li/session/sqlkv"
+	"lds.li/session/sqlstore"
+	"lds.li/session/storetest"
 )
 
 // TestKV_MySQL tests the compliance of the MySQL implementation
@@ -32,8 +32,8 @@ func TestKV_MySQL(t *testing.T) {
 	}
 
 	// Create KV store with MySQL dialect
-	kv, err := sqlkv.New(db, &sqlkv.Opts{
-		Dialect: sqlkv.MySQL,
+	kv, err := sqlstore.New(db, &sqlstore.Opts{
+		Dialect: sqlstore.MySQL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestKV_MySQL(t *testing.T) {
 
 	// Setup cleanup for test
 	clearFunc := func() {
-		_, err := db.Exec("DELETE FROM " + sqlkv.DefaultTableName)
+		_, err := db.Exec("DELETE FROM " + sqlstore.DefaultTableName)
 		if err != nil {
 			t.Fatalf("Failed to clear MySQL table: %v", err)
 		}
@@ -54,5 +54,5 @@ func TestKV_MySQL(t *testing.T) {
 	t.Cleanup(clearFunc)
 
 	// Run the compliance tests
-	kvtest.RunComplianceTest(t, kv, clearFunc)
+	storetest.RunComplianceTest(t, kv, clearFunc)
 }

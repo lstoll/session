@@ -7,8 +7,8 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3" // Import SQLite driver
-	"lds.li/session/kvtest"
-	"lds.li/session/sqlkv"
+	"lds.li/session/sqlstore"
+	"lds.li/session/storetest"
 )
 
 func setupSQLiteDB(t *testing.T) (*sql.DB, func()) {
@@ -29,8 +29,8 @@ func TestKV_SQLite(t *testing.T) {
 	t.Cleanup(cleanup)
 
 	// Create KV store with SQLite dialect
-	kv, err := sqlkv.New(db, &sqlkv.Opts{
-		Dialect: sqlkv.SQLite,
+	kv, err := sqlstore.New(db, &sqlstore.Opts{
+		Dialect: sqlstore.SQLite,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func TestKV_SQLite(t *testing.T) {
 
 	// Setup cleanup for test
 	clearFunc := func() {
-		_, err := db.Exec("DELETE FROM " + sqlkv.DefaultTableName)
+		_, err := db.Exec("DELETE FROM " + sqlstore.DefaultTableName)
 		if err != nil {
 			t.Fatalf("Failed to clear table: %v", err)
 		}
@@ -51,7 +51,7 @@ func TestKV_SQLite(t *testing.T) {
 	t.Cleanup(clearFunc)
 
 	// Run the compliance tests
-	kvtest.RunComplianceTest(t, kv, clearFunc)
+	storetest.RunComplianceTest(t, kv, clearFunc)
 }
 
 func TestKV_SQLite_GC(t *testing.T) {
@@ -59,8 +59,8 @@ func TestKV_SQLite_GC(t *testing.T) {
 	defer cleanup()
 
 	// Create KV store
-	kv, err := sqlkv.New(db, &sqlkv.Opts{
-		Dialect: sqlkv.SQLite,
+	kv, err := sqlstore.New(db, &sqlstore.Opts{
+		Dialect: sqlstore.SQLite,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -73,22 +73,14 @@ func TestKV_SQLite_GC(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Insert some test data directly
-	_, err = db.Exec("INSERT INTO "+sqlkv.DefaultTableName+" (id, data, expires_at) VALUES (?, ?, ?)",
-		"expired1", []byte(`{"test":"data1"}`), time.Now().Add(-1*time.Hour))
-	if err != nil {
+	// Insert test data via Add
+	if _, err = kv.Add(ctx, "expired1", time.Now().Add(-1*time.Hour), []byte(`{"test":"data1"}`)); err != nil {
 		t.Fatalf("Failed to insert test data: %v", err)
 	}
-
-	_, err = db.Exec("INSERT INTO "+sqlkv.DefaultTableName+" (id, data, expires_at) VALUES (?, ?, ?)",
-		"expired2", []byte(`{"test":"data2"}`), time.Now().Add(-2*time.Hour))
-	if err != nil {
+	if _, err = kv.Add(ctx, "expired2", time.Now().Add(-2*time.Hour), []byte(`{"test":"data2"}`)); err != nil {
 		t.Fatalf("Failed to insert test data: %v", err)
 	}
-
-	_, err = db.Exec("INSERT INTO "+sqlkv.DefaultTableName+" (id, data, expires_at) VALUES (?, ?, ?)",
-		"valid", []byte(`{"test":"data3"}`), time.Now().Add(1*time.Hour))
-	if err != nil {
+	if _, err = kv.Add(ctx, "valid", time.Now().Add(1*time.Hour), []byte(`{"test":"data3"}`)); err != nil {
 		t.Fatalf("Failed to insert test data: %v", err)
 	}
 
@@ -105,7 +97,7 @@ func TestKV_SQLite_GC(t *testing.T) {
 
 	// Check that expired keys are removed
 	var count int
-	err = db.QueryRow("SELECT COUNT(*) FROM "+sqlkv.DefaultTableName+" WHERE id IN (?, ?)",
+	err = db.QueryRow("SELECT COUNT(*) FROM "+sqlstore.DefaultTableName+" WHERE id IN (?, ?)",
 		"expired1", "expired2").Scan(&count)
 	if err != nil {
 		t.Fatalf("Failed to count expired keys: %v", err)
@@ -116,7 +108,7 @@ func TestKV_SQLite_GC(t *testing.T) {
 
 	// Check that valid key still exists
 	var data []byte
-	err = db.QueryRow("SELECT data FROM "+sqlkv.DefaultTableName+" WHERE id = ?", "valid").Scan(&data)
+	err = db.QueryRow("SELECT data FROM "+sqlstore.DefaultTableName+" WHERE id = ?", "valid").Scan(&data)
 	if err != nil {
 		t.Fatalf("Failed to get valid key: %v", err)
 	}

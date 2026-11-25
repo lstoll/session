@@ -7,8 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
-	"lds.li/session/kvtest"
-	"lds.li/session/sqlkv"
+	"lds.li/session/sqlstore"
+	"lds.li/session/storetest"
 )
 
 // TestKV_PostgreSQL tests the compliance of the PostgreSQL implementation with database/sql
@@ -30,8 +30,8 @@ func TestKV_PostgreSQL(t *testing.T) {
 	db := stdlib.OpenDBFromPool(pool)
 
 	// Create KV store with PostgreSQL dialect
-	kv, err := sqlkv.New(db, &sqlkv.Opts{
-		Dialect: sqlkv.PostgreSQL,
+	kv, err := sqlstore.New(db, &sqlstore.Opts{
+		Dialect: sqlstore.PostgreSQL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestKV_PostgreSQL(t *testing.T) {
 
 	// Setup cleanup for test
 	clearFunc := func() {
-		_, err := db.Exec("DELETE FROM " + sqlkv.DefaultTableName)
+		_, err := db.Exec("DELETE FROM " + sqlstore.DefaultTableName)
 		if err != nil {
 			t.Fatalf("Failed to clear PostgreSQL table: %v", err)
 		}
@@ -52,5 +52,5 @@ func TestKV_PostgreSQL(t *testing.T) {
 	t.Cleanup(clearFunc)
 
 	// Run the compliance tests
-	kvtest.RunComplianceTest(t, kv, clearFunc)
+	storetest.RunComplianceTest(t, kv, clearFunc)
 }
