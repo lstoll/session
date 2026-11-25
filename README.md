@@ -2,111 +2,84 @@
 
 [![Go Reference](https://pkg.go.dev/badge/lds.li/session.svg)](https://pkg.go.dev/lds.li/session)
 
-Typed HTTP sessions for Go. Session data normally lives in a server-side `KV`
-store, with encrypted cookie sessions available when needed.
+Stateful HTTP sessions for Go, made of independently typed keys, with
+[Device Bound Session Credentials (DBSC)](https://w3c.github.io/webappsec-dbsc/)
+support.
 
 ```sh
 go get lds.li/session
 ```
 
 ```go
-type SessionData struct {
-	UserID string `json:"user_id"`
-}
+var userKey = session.NewKey[User]("auth.user")
 
-sessions, err := session.NewKVManager[SessionData](session.NewMemoryKV(), nil)
-if err != nil {
-	log.Fatal(err)
-}
+mgr, err := session.NewManager(store, session.ManagerOptions{
+	IdleTimeout: 8 * time.Hour,
+})
+mw, err := session.NewMiddleware(mgr, session.MiddlewareOptions{})
 
-mux := http.NewServeMux()
 mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
-	sess := sessions.FromContext(r.Context())
-	sess.Get().UserID = "123"
-	sess.Reset()
-})
-mux.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
-	sessions.FromContext(r.Context()).Delete()
+	sess := session.FromContext(r.Context())
+	userKey.Set(sess, User{ID: "123"})
+	if err := sess.Renew(r.Context(), w, session.WithFreshLifetime()); err != nil {
+		http.Error(w, "could not save session", http.StatusServiceUnavailable)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 })
 
-handler := sessions.Wrap(mux)
+handler := mw.Wrap(mux)
 ```
 
-Call `Reset` when establishing an authenticated identity so a previously issued session ID cannot be reused after login. `Reset` also restarts the session lifetime.
-
-By default a session lives 24 hours from creation (`MaxLifetime`). It is a session cookie (`Persist` off), the browser will drop it when the process ends. `Persist` requires `MaxLifetime`, in this case the cookie will be stored and last between browser processes. Set `IdleTimeout` if you want sliding expiry on session access.
-
-`NewMemoryKV` is useful for tests and single-process development. Production
-deployments normally provide a shared `KV` implementation. The
-[`sqlkv`](https://pkg.go.dev/lds.li/session/sqlkv) package provides one for
-`database/sql`.
-
-Sessions use JSON encoding by default. Set `Codec: session.GobCodec{}` to use
-gob instead. All instances sharing a store must use the same codec, and changing
-it invalidates existing sessions.
-
-Cookie-backed sessions are available when self-contained storage is useful:
+Manual loading without middleware uses the same `Session` API:
 
 ```go
-aead, err := session.NewRotatingAESGCM(currentKey, previousKey)
+sess, err := mgr.Load(r)
 if err != nil {
-	log.Fatal(err)
+	http.Error(w, "session unavailable", http.StatusServiceUnavailable)
+	return
 }
-cookieSessions, err := session.NewCookieManager[SessionData](aead, nil)
-if err != nil {
-	log.Fatal(err)
-}
+u, ok := userKey.Get(sess)
 ```
 
-Cookie sessions are self-contained. The server can expire the browser's copy,
-but it cannot revoke a copied cookie before its expiry. Load keys from a secret
-store and keep the current key first. `NewRotatingAESGCM` and
-`NewHMACSHA256Authenticator` both accept older keys for rotation.
+## Concepts
 
-`Get` returns borrowed request-scoped `*SessionData`; it must not escape the
-request or be accessed concurrently. Mutation alone does not schedule a write:
-call `Save` after changing application data. `Save` snapshots the current value
-for writing at response commit. Metadata-only writes
-such as flashes reuse the latest loaded or explicitly saved application
-payload. Mutations after `Save` are not included unless `Save` is called again.
-`Reset` rotates the identifier and snapshots the current data. Session writes
-after the response has committed panic.
+- **Typed keys.** Each package declares the keys it owns with `NewKey[T]`
+  (no global registry). Values are JSON; `KeyMaxAge` expires a value
+  independently of the session.
+- **Manual-first, middleware-second.** `Manager` handles explicit `Load(r)`,
+  `Save(ctx, w)`, `Renew(ctx, w, opts...)`, and `Destroy(ctx, w)`.
+  `Middleware` is a separate type built on `Manager`'s public API for eager
+  loading, error handling, DBSC routing, and `FromContext`.
+- **Explicit persistence.** `Get`/`Set`/`Delete`/`Take` change only the
+  request's view. `Save`, `Renew`, and `Destroy` write immediately, set
+  cookies with `Cache-Control: no-store`, and return errors.
+- **Linearizable lifecycle.** `Renew` rotates the credential (`Add` new,
+  then `Delete` old) and `Destroy` revokes server-side. Stale requests
+  receive `ErrRevoked`. Read-only idle refreshes use `Store.Touch` and never
+  overwrite concurrent `Save`s.
+- **Easy to test.** Use `&session.Session{}` directly for unit tests of key
+  logic, or `NewMemoryStore()` with an injectable `Now` clock for
+  deterministic expiry and concurrency tests.
 
-The manager type parameter may be any non-pointer, non-interface type. `Get`
-itself is never nil, but a zero-valued application type can still contain nil
-maps, slices, or pointers that the application must initialize normally.
+## Storage
 
-## Testing
+`NewMemoryStore` is included for tests and single-process development.
+`sqlstore` provides a `database/sql` backend for PostgreSQL, MySQL, SQLite, and
+generic SQL.
 
-The `sessiontest` package attaches a session directly to a request without
-running storage or cookie middleware:
-
-```go
-req, change := sessiontest.WithSession(t, req, sessions, SessionData{UserID: "123"})
-sessions.Wrap(handler).ServeHTTP(recorder, req)
-
-if !change.Saved() {
-	t.Fatal("handler did not update the session")
-}
-```
-
-Options are available for new sessions and initial flash messages.
+Custom backends implement `Store` (`Get` multi-key with `ExpiresAt`, `Add`,
+`Replace`, `Touch`, and `Delete` returning deleted count)—supported directly
+by SQL, Redis/Valkey, DynamoDB, and etcd without CAS, versions, or Lua.
+Stores must not evict records before `expiresAt`. Use `storetest` to verify an
+implementation.
 
 ## DBSC
 
-KV-backed sessions can be bound to a device using Device Bound Session
-Credentials:
+Configure `ManagerOptions.DBSC` to bind sessions to a device key using
+[Device Bound Session Credentials](https://w3c.github.io/webappsec-dbsc/).
+`Manager.DBSCHandler()` serves the registration and refresh endpoints (and
+`Middleware.Wrap` routes them automatically). Binding does not authenticate
+a user or protect against CSRF.
 
-```go
-sessions, err := session.NewKVManager[SessionData](store, &session.KVManagerOpts[SessionData]{
-	DBSCRefreshInterval:  10 * time.Minute,
-	DBSCOrigin:           "https://example.com",
-	DBSCRegistrationPath: "/dbsc/register",
-	DBSCRefreshPath:      "/dbsc/refresh",
-})
-```
-
-The manager serves the registration and refresh endpoints and enforces proofs
-on protected sessions. The implementation follows the current [W3C Editor's
-Draft](https://w3c.github.io/webappsec-dbsc/) and has end-to-end coverage against
-Chrome.
+See [DESIGN.md](DESIGN.md) for the full architecture and guarantees.
