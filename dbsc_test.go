@@ -5,6 +5,8 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
 	"lds.li/session/internal/dbscproof"
 )
 
@@ -27,21 +27,50 @@ func newTestECKey(t *testing.T) *ecdsa.PrivateKey {
 	return k
 }
 
+func pad32Bytes(b []byte) []byte {
+	if len(b) >= 32 {
+		return b
+	}
+	out := make([]byte, 32)
+	copy(out[32-len(b):], b)
+	return out
+}
+
 func signDBSCProof(t *testing.T, key *ecdsa.PrivateKey, challenge string, includeJWK bool) string {
 	t.Helper()
-	opts := (&jose.SignerOptions{}).WithType(jose.ContentType(dbscproof.Type))
+	hdr := map[string]any{
+		"typ": dbscproof.Type,
+		"alg": "ES256",
+	}
 	if includeJWK {
-		opts = opts.WithHeader("jwk", jose.JSONWebKey{Key: &key.PublicKey, Algorithm: string(jose.ES256)})
+		pubBytes, err := key.PublicKey.Bytes()
+		if err != nil {
+			t.Fatalf("PublicKey.Bytes: %v", err)
+		}
+		hdr["jwk"] = map[string]string{
+			"kty": "EC",
+			"crv": "P-256",
+			"x":   base64.RawURLEncoding.EncodeToString(pubBytes[1:33]),
+			"y":   base64.RawURLEncoding.EncodeToString(pubBytes[33:65]),
+		}
 	}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, opts)
+	hdrBytes, err := json.Marshal(hdr)
 	if err != nil {
-		t.Fatalf("NewSigner: %v", err)
+		t.Fatalf("Marshal hdr: %v", err)
 	}
-	raw, err := jwt.Signed(signer).Claims(map[string]any{"jti": challenge}).Serialize()
+	claimsBytes, err := json.Marshal(map[string]any{"jti": challenge})
 	if err != nil {
-		t.Fatalf("Serialize: %v", err)
+		t.Fatalf("Marshal claims: %v", err)
 	}
-	return raw
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." +
+		base64.RawURLEncoding.EncodeToString(claimsBytes)
+	digest := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.Sign: %v", err)
+	}
+	sig := append(pad32Bytes(r.Bytes()), pad32Bytes(s.Bytes())...)
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
 func extractChallengeFromRegHeader(t *testing.T, hdr string) string {

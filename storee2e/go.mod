@@ -1,6 +1,6 @@
 module lds.li/session/storee2e
 
-go 1.26
+go 1.27
 
 require (
 	github.com/go-sql-driver/mysql v1.8.0
@@ -11,7 +11,6 @@ require (
 
 require (
 	filippo.io/edwards25519 v1.1.0 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.2 // indirect

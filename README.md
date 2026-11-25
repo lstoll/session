@@ -95,5 +95,3 @@ Configure `ManagerOptions.DBSC` to bind sessions to a device key using
 `Manager.DBSCHandler()` serves the registration and refresh endpoints (and
 `Middleware.Wrap` routes them automatically). Binding does not authenticate
 a user or protect against CSRF.
-
-See [DESIGN.md](DESIGN.md) for the full architecture and guarantees.

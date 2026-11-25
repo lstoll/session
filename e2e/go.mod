@@ -1,6 +1,6 @@
 module lds.li/session/e2e
 
-go 1.26
+go 1.27
 
 require (
 	github.com/chromedp/cdproto v0.0.0-20260405000525-47a8ff65b46a
@@ -10,7 +10,6 @@ require (
 
 require (
 	github.com/chromedp/sysutil v1.1.0 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/go-json-experiment/json v0.0.0-20260214004413-d219187c3433 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
