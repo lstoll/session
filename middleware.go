@@ -55,10 +55,19 @@ func NewMiddleware(mgr *Manager, opts MiddlewareOptions) (*Middleware, error) {
 // On a store error, Wrap invokes ErrorHandler and does not call next.
 // Wrap does not wrap w and does not persist anything after next returns.
 func (mw *Middleware) Wrap(next http.Handler) http.Handler {
+	dbscHandler := mw.mgr.DBSCHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mw.mgr.dbsc != nil && (r.URL.Path == mw.mgr.dbsc.registrationPath || r.URL.Path == mw.mgr.dbsc.refreshPath) {
+			dbscHandler.ServeHTTP(w, r)
+			return
+		}
 		sess, err := mw.mgr.Load(r)
 		if err != nil {
 			mw.errorHandler(w, r, err)
+			return
+		}
+		if sess.unboundMissingProof && mw.onUnboundRequest != nil {
+			mw.onUnboundRequest(w, r)
 			return
 		}
 		ctx := context.WithValue(r.Context(), defaultContextKey{}, sess)

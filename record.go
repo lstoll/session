@@ -27,11 +27,13 @@ const (
 type record struct {
 	createdAt time.Time
 	entries   map[string]entry
+	bound     bool
 }
 
 type wireRecord struct {
 	CreatedAt time.Time        `json:"created_at"`
 	Entries   map[string]entry `json:"entries,omitempty"`
+	Bound     bool             `json:"bound,omitempty"`
 }
 
 type entry struct {
@@ -51,6 +53,7 @@ func encodeRecord(r *record) ([]byte, error) {
 	w := wireRecord{
 		CreatedAt: r.createdAt.UTC(),
 		Entries:   r.entries,
+		Bound:     r.bound,
 	}
 	body, err := json.Marshal(w)
 	if err != nil {
@@ -79,6 +82,7 @@ func decodeRecord(b []byte) (*record, error) {
 	return &record{
 		createdAt: w.CreatedAt,
 		entries:   w.Entries,
+		bound:     w.Bound,
 	}, nil
 }
 

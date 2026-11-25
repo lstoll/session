@@ -22,9 +22,7 @@ import (
 	"lds.li/session"
 )
 
-type sessionData struct {
-	User string
-}
+var userKey = session.NewKey[string]("e2e.user")
 
 const (
 	testDBSCBoundCookieName = "__Host-session-id-bound"
@@ -87,20 +85,24 @@ func startDBSCTestServer(t *testing.T) (string, string) {
 	}
 	baseURL := "https://127.0.0.1:" + port
 
-	mgr := newDBSCTestManager(t, baseURL)
+	mw := newDBSCTestMiddleware(t, baseURL)
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		sess := mgr.FromContext(r.Context())
-		sess.Get().User = "alice"
-		sess.Save()
+		sess := session.FromContext(r.Context())
+		userKey.Set(sess, "alice")
+		if err := sess.Save(r.Context(), w); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		_, _ = w.Write([]byte("logged in"))
 	})
 
 	mux.HandleFunc("/protected", func(w http.ResponseWriter, r *http.Request) {
-		sess := mgr.FromContext(r.Context())
-		if sess.Get().User != "alice" {
+		sess := session.FromContext(r.Context())
+		u, ok := userKey.Get(sess)
+		if !ok || u != "alice" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -110,8 +112,8 @@ func startDBSCTestServer(t *testing.T) (string, string) {
 		}
 	})
 	mux.HandleFunc("/bound", func(w http.ResponseWriter, r *http.Request) {
-		sess := mgr.FromContext(r.Context())
-		if sess.IsDeviceBound() {
+		sess := session.FromContext(r.Context())
+		if sess.DeviceBound() {
 			w.Write([]byte("bound"))
 			return
 		}
@@ -130,7 +132,7 @@ func startDBSCTestServer(t *testing.T) (string, string) {
 		http.Redirect(w, r, "/protected", http.StatusTemporaryRedirect)
 	})
 
-	ts := httptest.NewUnstartedServer(mgr.Wrap(mux))
+	ts := httptest.NewUnstartedServer(mw.Wrap(mux))
 	ts.Listener = ln
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
@@ -157,27 +159,36 @@ func certSPKIAllowlist(cert *x509.Certificate) string {
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
-func newDBSCTestManager(t *testing.T, origin string) *session.Manager[sessionData] {
+func newDBSCTestMiddleware(t *testing.T, origin string) *session.Middleware {
 	t.Helper()
-	kv := session.NewMemoryKV()
-	opts := &session.KVManagerOpts[sessionData]{
-		IdleTimeout:          1 * time.Hour,
-		MaxLifetime:          24 * time.Hour,
-		DBSCRefreshInterval:  5 * time.Minute,
-		DBSCRegistrationPath: "/register",
-		DBSCRefreshPath:      "/dbsc/refresh",
-		DBSCOrigin:           origin,
-		CookieOpts: &session.SessionCookieOpts{
+	auth, err := session.NewHMACSHA256Authenticator(make([]byte, 32))
+	if err != nil {
+		t.Fatalf("failed to create authenticator: %v", err)
+	}
+	mgr, err := session.NewManager(session.NewMemoryStore(), session.ManagerOptions{
+		IdleTimeout: 1 * time.Hour,
+		MaxLifetime: 24 * time.Hour,
+		Cookie: session.CookieConfig{
 			Name:    "__Host-session-id",
 			Path:    "/",
 			Persist: true,
 		},
-	}
-	mgr, err := session.NewKVManager[sessionData](kv, opts)
+		DBSC: &session.DBSCOptions{
+			GrantAuthenticator: auth,
+			RefreshInterval:    5 * time.Minute,
+			RegistrationPath:   "/register",
+			RefreshPath:        "/dbsc/refresh",
+			Origin:             origin,
+		},
+	})
 	if err != nil {
-		t.Fatalf("failed to create kv manager: %v", err)
+		t.Fatalf("failed to create manager: %v", err)
 	}
-	return mgr
+	mw, err := session.NewMiddleware(mgr, session.MiddlewareOptions{})
+	if err != nil {
+		t.Fatalf("failed to create middleware: %v", err)
+	}
+	return mw
 }
 
 func runDBSCChromeFlow(t *testing.T, baseURL, spkiAllowlist string) {
@@ -339,24 +350,37 @@ func drainDBSCRefreshEvents(events <-chan *network.EventDeviceBoundSessionEventO
 // TestLoginResponseIncludesSecureSessionRegistration checks that the session
 // stack emits DBSC registration headers over HTTPS (no Chrome DBSC required).
 func TestLoginResponseIncludesSecureSessionRegistration(t *testing.T) {
-	kv := session.NewMemoryKV()
-	mgr, err := session.NewKVManager[sessionData](kv, &session.KVManagerOpts[sessionData]{
-		IdleTimeout:          time.Hour,
-		DBSCRefreshInterval:  5 * time.Minute,
-		DBSCRegistrationPath: "/register",
-		DBSCOrigin:           "https://example.test",
+	auth, err := session.NewHMACSHA256Authenticator(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := session.NewManager(session.NewMemoryStore(), session.ManagerOptions{
+		IdleTimeout: time.Hour,
+		DBSC: &session.DBSCOptions{
+			GrantAuthenticator: auth,
+			RefreshInterval:    5 * time.Minute,
+			RegistrationPath:   "/register",
+			Origin:             "https://example.test",
+		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mw, err := session.NewMiddleware(mgr, session.MiddlewareOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		sess := mgr.FromContext(r.Context())
-		sess.Get().User = "alice"
-		sess.Save()
+		sess := session.FromContext(r.Context())
+		userKey.Set(sess, "alice")
+		if err := sess.Save(r.Context(), w); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.Write([]byte("ok"))
 	})
-	ts := httptest.NewTLSServer(mgr.Wrap(mux))
+	ts := httptest.NewTLSServer(mw.Wrap(mux))
 	defer ts.Close()
 	c := ts.Client()
 	c.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}

@@ -25,8 +25,10 @@ var (
 
 	// ErrDeviceBindingRequired is returned when Save is called on an
 	// anonymous session created because a device-bound session arrived
-	// without a valid bound proof. Renew or Destroy can still replace or
-	// clear the cookie.
+	// without a valid bound proof. Handlers that intentionally establish a
+	// fresh session (such as login flows) should call Renew(ctx, w,
+	// WithFreshLifetime())—or fall back to it on ErrDeviceBindingRequired—
+	// while Destroy clears the cookie.
 	ErrDeviceBindingRequired = errors.New("session: device binding proof required")
 
 	// ErrUnsupported is returned when an operation requires a feature that

@@ -64,6 +64,9 @@ type ManagerOptions struct {
 	// malformed or forged cookies skip the Store lookup.
 	IDAuthenticator Authenticator
 
+	// DBSC enables Device Bound Session Credentials. Nil disables DBSC.
+	DBSC *DBSCOptions
+
 	// KeyErrorHandler is called when a stored key value fails to decode.
 	// The value is treated as absent.
 	KeyErrorHandler func(ctx context.Context, key string, err error)
@@ -81,6 +84,7 @@ type Manager struct {
 	maxSize         int
 	cookie          CookieConfig
 	idAuth          Authenticator
+	dbsc            *dbscConfig
 	keyErrorHandler func(ctx context.Context, key string, err error)
 	now             func() time.Time
 }
@@ -144,6 +148,11 @@ func NewManager(store Store, opts ManagerOptions) (*Manager, error) {
 		return nil, errors.New("session: Cookie.Persist requires MaxLifetime > 0")
 	}
 
+	dbscCfg, err := validateDBSC(opts.DBSC, cookie, maxLifetime, idleTimeout)
+	if err != nil {
+		return nil, err
+	}
+
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -156,6 +165,7 @@ func NewManager(store Store, opts ManagerOptions) (*Manager, error) {
 		maxSize:         maxSize,
 		cookie:          cookie,
 		idAuth:          opts.IDAuthenticator,
+		dbsc:            dbscCfg,
 		keyErrorHandler: opts.KeyErrorHandler,
 		now:             now,
 	}, nil
@@ -165,41 +175,89 @@ func NewManager(store Store, opts ManagerOptions) (*Manager, error) {
 // unauthenticated, or expired cookies return a new empty [Session] with nil
 // error. Store failures are returned to the caller.
 //
+// When DBSC is enabled and the session has an enrolled device binding, Load
+// validates the short-lived bound cookie. If the bound proof is missing or
+// invalid, Load returns an anonymous Session whose Save returns
+// [ErrDeviceBindingRequired] (while Renew and Destroy can still replace or
+// clear the cookie).
+//
 // When IdleTimeout is configured, Load may extend the record's store expiry
-// via [Store.Touch], rate-limited to a fraction of IdleTimeout. Touch errors
-// are ignored.
+// via [Store.Touch], rate-limited to a fraction of IdleTimeout. For bound
+// sessions, the binding record is touched before the session record. Touch
+// errors are ignored.
 func (m *Manager) Load(r *http.Request) (*Session, error) {
 	ctx := r.Context()
+	allowOffer := dbscFirstPartyRequest(r)
 	c, err := r.Cookie(m.cookie.Name)
 	if err != nil {
-		return &Session{mgr: m, ctx: ctx}, nil
+		return &Session{mgr: m, ctx: ctx, allowDBSCOffer: allowOffer}, nil
 	}
 
 	cred, ok := parseCookieValue(c.Value, m.idAuth)
 	if !ok {
-		return &Session{mgr: m, ctx: ctx}, nil
+		return &Session{mgr: m, ctx: ctx, allowDBSCOffer: allowOffer}, nil
 	}
 
-	items, err := m.store.Get(ctx, cred.recKey())
+	var keys []string
+	if m.dbsc != nil {
+		keys = []string{cred.recKey(), cred.bindKey()}
+	} else {
+		keys = []string{cred.recKey()}
+	}
+
+	items, err := m.store.Get(ctx, keys...)
 	if err != nil {
 		return nil, fmt.Errorf("session: loading session: %w", err)
 	}
-	if len(items) != 1 || !items[0].Found {
-		return &Session{mgr: m, ctx: ctx}, nil
+	if len(items) < 1 || !items[0].Found {
+		return &Session{mgr: m, ctx: ctx, allowDBSCOffer: allowOffer}, nil
 	}
 
 	item := items[0]
 	now := m.now()
 	if !item.ExpiresAt.IsZero() && !now.Before(item.ExpiresAt) {
-		return &Session{mgr: m, ctx: ctx}, nil
+		return &Session{mgr: m, ctx: ctx, allowDBSCOffer: allowOffer}, nil
 	}
 
 	rec, err := decodeRecord(item.Value)
 	if err != nil {
-		return &Session{mgr: m, ctx: ctx}, nil
+		return &Session{mgr: m, ctx: ctx, allowDBSCOffer: allowOffer}, nil
 	}
 	if m.maxLifetime > 0 && !now.Before(rec.createdAt.Add(m.maxLifetime)) {
-		return &Session{mgr: m, ctx: ctx}, nil
+		return &Session{mgr: m, ctx: ctx, allowDBSCOffer: allowOffer}, nil
+	}
+
+	var bind *bindingRecord
+	if m.dbsc != nil && len(items) >= 2 && items[1].Found {
+		bindItem := items[1]
+		if bindItem.ExpiresAt.IsZero() || now.Before(bindItem.ExpiresAt) {
+			if decoded, err := decodeBinding(bindItem.Value); err == nil {
+				bind = decoded
+			}
+		}
+	}
+
+	if rec.bound && bind == nil {
+		// The session record was previously written as bound, but its binding
+		// record is gone; fail closed rather than downgrading to unbound.
+		return &Session{
+			mgr:                 m,
+			ctx:                 ctx,
+			allowDBSCOffer:      allowOffer,
+			unboundMissingProof: true,
+		}, nil
+	}
+
+	if bind != nil {
+		bc, err := r.Cookie(m.dbsc.boundCookieName)
+		if err != nil || !m.dbsc.verifyBoundGrant(bc.Value, cred.id, bind.ID, now) {
+			return &Session{
+				mgr:                 m,
+				ctx:                 ctx,
+				allowDBSCOffer:      allowOffer,
+				unboundMissingProof: true,
+			}, nil
+		}
 	}
 
 	exp := item.ExpiresAt
@@ -207,18 +265,29 @@ func (m *Manager) Load(r *http.Request) (*Session, error) {
 		desired := m.expiresAt(now, rec.createdAt)
 		threshold := m.idleTimeout / 4
 		if exp.IsZero() || desired.Sub(exp) >= threshold {
-			if touched, err := m.store.Touch(ctx, cred.recKey(), desired); err == nil && touched {
-				exp = desired
+			touchSession := true
+			if bind != nil {
+				if touched, err := m.store.Touch(ctx, cred.bindKey(), desired); err != nil || !touched {
+					touchSession = false
+				}
+			}
+			if touchSession {
+				if touched, err := m.store.Touch(ctx, cred.recKey(), desired); err == nil && touched {
+					exp = desired
+				}
 			}
 		}
 	}
 
 	return &Session{
-		mgr:       m,
-		ctx:       ctx,
-		cred:      cred,
-		rec:       rec,
-		expiresAt: exp,
+		mgr:            m,
+		ctx:            ctx,
+		cred:           cred,
+		rec:            rec,
+		expiresAt:      exp,
+		binding:        bind,
+		deviceBound:    bind != nil,
+		allowDBSCOffer: allowOffer,
 	}, nil
 }
 

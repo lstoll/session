@@ -12,13 +12,17 @@ import (
 // tests; calling Save, Renew, or Destroy on a detached Session returns
 // [ErrDetached]. A Session is not safe for concurrent use.
 type Session struct {
-	mgr       *Manager
-	ctx       context.Context
-	cred      credential
-	rec       *record
-	expiresAt time.Time
-	pending   map[string]change
-	dead      error
+	mgr                 *Manager
+	ctx                 context.Context
+	cred                credential
+	rec                 *record
+	expiresAt           time.Time
+	pending             map[string]change
+	dead                error
+	binding             *bindingRecord
+	deviceBound         bool
+	allowDBSCOffer      bool
+	unboundMissingProof bool
 }
 
 // RenewOption configures [Session.Renew].
@@ -59,7 +63,29 @@ func (s *Session) CreatedAt() time.Time {
 // DeviceBound reports whether this session has an enrolled DBSC device and
 // this request presented a valid bound proof.
 func (s *Session) DeviceBound() bool {
-	return false
+	return s.deviceBound
+}
+
+// OfferDeviceBinding asks the browser to bind the session to a device by
+// setting a Secure-Session-Registration header on w. Successful Save and
+// Renew calls make this offer automatically while the session is unbound;
+// use OfferDeviceBinding on responses that do not save.
+//
+// It is a no-op when the session is new, already bound, or the request is
+// cross-site/same-site. It returns [ErrDetached] on a detached Session and
+// [ErrUnsupported] when DBSC is not configured on the Manager.
+func (s *Session) OfferDeviceBinding(w http.ResponseWriter, r *http.Request) error {
+	if s.mgr == nil {
+		return ErrDetached
+	}
+	if s.mgr.dbsc == nil {
+		return ErrUnsupported
+	}
+	if s.IsNew() || s.binding != nil || !dbscFirstPartyRequest(r) {
+		return nil
+	}
+	s.mgr.offerDBSCRegistration(w, s.cred.id, s.mgr.now())
+	return nil
 }
 
 func (s *Session) now() time.Time {
@@ -136,13 +162,23 @@ func (s *Session) isExpiredAt(now time.Time) bool {
 }
 
 // Save persists pending changes to storage and sets the session cookie when
-// creating a new session. Concurrent saves are last-writer-wins.
+// creating a new session (or on every write for a cookie manager). Concurrent
+// saves are last-writer-wins.
 //
 // Save is a no-op when there are no pending changes, or on a new session when
 // pending changes leave no keys (use Renew to establish an empty session).
+//
+// On a device-bound session whose request arrived without a valid bound proof,
+// Save returns [ErrDeviceBindingRequired] to avoid overwriting the browser's
+// cookie during a refresh. Handlers starting a new login flow should call
+// Renew(ctx, w, WithFreshLifetime()) (or fall back to it on
+// ErrDeviceBindingRequired).
 func (s *Session) Save(ctx context.Context, w http.ResponseWriter) error {
 	if s.mgr == nil {
 		return ErrDetached
+	}
+	if s.unboundMissingProof {
+		return ErrDeviceBindingRequired
 	}
 	if s.dead != nil {
 		return s.dead
@@ -171,7 +207,8 @@ func (s *Session) Save(ctx context.Context, w http.ResponseWriter) error {
 		createdAt = s.rec.createdAt
 	}
 	exp := s.mgr.expiresAt(now, createdAt)
-	newRec := &record{createdAt: createdAt, entries: entries}
+	bound := s.binding != nil || (s.rec != nil && s.rec.bound)
+	newRec := &record{createdAt: createdAt, entries: entries, bound: bound}
 	encoded, err := encodeRecord(newRec)
 	if err != nil {
 		return err
@@ -197,11 +234,30 @@ func (s *Session) Save(ctx context.Context, w http.ResponseWriter) error {
 			return errors.New("session: credential collision")
 		}
 		s.mgr.writeCookieValue(w, cookieVal, createdAt, now)
+		if s.mgr.dbsc != nil && s.allowDBSCOffer {
+			s.mgr.offerDBSCRegistration(w, cred.id, now)
+		}
 		s.cred = cred
 		s.rec = newRec
 		s.expiresAt = exp
 		s.pending = nil
 		return nil
+	}
+
+	// Keep any DBSC binding record's expiry at least as long as the session
+	// record. Even if s.binding == nil, a concurrent registration may have
+	// added bindKey after Load; a best-effort Touch keeps it in sync.
+	if s.mgr.dbsc != nil {
+		touched, err := s.mgr.store.Touch(ctx, s.cred.bindKey(), exp)
+		if s.binding != nil {
+			if err != nil {
+				return err
+			}
+			if !touched {
+				s.dead = ErrRevoked
+				return ErrRevoked
+			}
+		}
 	}
 
 	replaced, err := s.mgr.store.Replace(ctx, s.cred.recKey(), exp, encoded)
@@ -211,6 +267,9 @@ func (s *Session) Save(ctx context.Context, w http.ResponseWriter) error {
 	if !replaced {
 		s.dead = ErrRevoked
 		return ErrRevoked
+	}
+	if s.mgr.dbsc != nil && s.binding == nil && s.allowDBSCOffer {
+		s.mgr.offerDBSCRegistration(w, s.cred.id, now)
 	}
 	s.rec = newRec
 	s.expiresAt = exp
@@ -258,7 +317,8 @@ func (s *Session) Renew(ctx context.Context, w http.ResponseWriter, opts ...Rene
 		createdAt = s.rec.createdAt
 	}
 	exp := s.mgr.expiresAt(now, createdAt)
-	newRec := &record{createdAt: createdAt, entries: entries}
+	bound := s.binding != nil || (s.rec != nil && s.rec.bound)
+	newRec := &record{createdAt: createdAt, entries: entries, bound: bound}
 	encoded, err := encodeRecord(newRec)
 	if err != nil {
 		return err
@@ -284,11 +344,28 @@ func (s *Session) Renew(ctx context.Context, w http.ResponseWriter, opts ...Rene
 			return errors.New("session: credential collision")
 		}
 		s.mgr.writeCookieValue(w, cookieVal, createdAt, now)
+		if s.mgr.dbsc != nil && s.allowDBSCOffer {
+			s.mgr.offerDBSCRegistration(w, cred.id, now)
+		}
 		s.cred = cred
 		s.rec = newRec
 		s.expiresAt = exp
 		s.pending = nil
+		s.unboundMissingProof = false
 		return nil
+	}
+
+	if s.mgr.dbsc != nil {
+		touched, err := s.mgr.store.Touch(ctx, s.cred.bindKey(), exp)
+		if s.binding != nil {
+			if err != nil {
+				return err
+			}
+			if !touched {
+				s.dead = ErrRevoked
+				return ErrRevoked
+			}
+		}
 	}
 
 	newCred, err := s.cred.rotateSecret()
@@ -318,6 +395,9 @@ func (s *Session) Renew(ctx context.Context, w http.ResponseWriter, opts ...Rene
 	}
 
 	s.mgr.writeCookieValue(w, cookieVal, createdAt, now)
+	if s.mgr.dbsc != nil && s.binding == nil && s.allowDBSCOffer {
+		s.mgr.offerDBSCRegistration(w, newCred.id, now)
+	}
 	s.cred = newCred
 	s.rec = newRec
 	s.expiresAt = exp
@@ -333,8 +413,12 @@ func (s *Session) Destroy(ctx context.Context, w http.ResponseWriter) error {
 		return ErrDetached
 	}
 	if !s.IsNew() && s.dead == nil {
-		if _, err := s.mgr.store.Delete(ctx, s.cred.recKey()); err != nil {
+		deleted, err := s.mgr.store.Delete(ctx, s.cred.recKey())
+		if err != nil {
 			return err
+		}
+		if deleted > 0 && s.mgr.dbsc != nil {
+			_, _ = s.mgr.store.Delete(ctx, s.cred.bindKey())
 		}
 	}
 	s.cred = credential{}
@@ -342,6 +426,10 @@ func (s *Session) Destroy(ctx context.Context, w http.ResponseWriter) error {
 	s.expiresAt = time.Time{}
 	s.pending = nil
 	s.dead = nil
+	s.binding = nil
+	s.deviceBound = false
+	s.unboundMissingProof = false
 	s.mgr.clearCookie(w)
+	s.mgr.clearBoundCookie(w)
 	return nil
 }
