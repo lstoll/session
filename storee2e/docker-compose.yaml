@@ -32,6 +32,17 @@ services:
       timeout: 5s
       retries: 5
 
+  valkey:
+    image: valkey/valkey:8
+    command: ["valkey-server", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6388:6379"  # Use non-standard port 6388 on host
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
 volumes:
   postgres_data:
   mysql_data:

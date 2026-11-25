@@ -66,7 +66,8 @@ u, ok := userKey.Get(sess)
 
 `NewMemoryStore` is included for tests and single-process development.
 `sqlstore` provides a `database/sql` backend for PostgreSQL, MySQL, SQLite, and
-generic SQL.
+generic SQL. `valkeystore` (a separate Go module so the core stays
+zero-dependency) provides a Valkey/Redis backend using `valkey-go`.
 
 Custom backends implement `Store` (`Get` multi-key with `ExpiresAt`, `Add`,
 `Replace`, `Touch`, and `Delete` returning deleted count)—supported directly
